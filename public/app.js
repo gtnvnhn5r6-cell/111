@@ -17,6 +17,7 @@ const STORAGE = {
   conversations: 'dsc.conversations.v1',
   active: 'dsc.active.v1',
   theme: 'dsc.theme.v1',
+  drafts: 'dsc.drafts.v1',
 };
 
 const DEFAULT_SETTINGS = {
@@ -678,6 +679,7 @@ const dom = {
   composer: $('#composer'),
   input: $('#input'),
   inputHint: $('#inputHint'),
+  draftStatus: $('#draftStatus'),
   contextMeter: $('#contextMeter'),
   contextTrack: $('#contextTrack'),
   contextFill: $('#contextFill'),
@@ -1877,11 +1879,13 @@ async function saveEditedMessage(messageId, rawText) {
 
 function switchConversation(id) {
   if (state.streaming) stopStreaming();
+  flushDraftSave();
   clearPendingImages();
   state.activeId = id;
   persist();
   renderSidebar();
   renderConversation();
+  restoreDraft({ announce: true });
   closeSidebar();
 }
 
@@ -1889,21 +1893,28 @@ function deleteConversation(id) {
   const conv = state.conversations.find((item) => item.id === id);
   if (!conv) return;
   if (!confirm(`删除对话「${conv.title}」？此操作无法撤销。`)) return;
+  flushDraftSave();
+  const activeChanged = state.activeId === id;
   if (state.streaming?.convId === id) stopStreaming();
   state.conversations = state.conversations.filter((item) => item.id !== id);
-  if (state.activeId === id) state.activeId = state.conversations[0]?.id || null;
+  clearDraft(id);
+  if (activeChanged) state.activeId = state.conversations[0]?.id || null;
   persist();
   renderSidebar();
   renderConversation();
+  if (activeChanged) restoreDraft({ announce: Boolean(state.activeId) });
   toast('对话已删除');
 }
 
 function newChat() {
   if (state.streaming) stopStreaming();
+  flushDraftSave();
   clearPendingImages();
+  clearDraft(DRAFT_NEW_KEY);
+  state.activeId = null;
   dom.input.value = '';
   autosizeInput();
-  state.activeId = null;
+  hideDraftStatus();
   persist();
   renderSidebar();
   renderConversation();
@@ -2418,6 +2429,117 @@ function updateComposerHint() {
 }
 
 /* ============================================================
+   Draft autosave
+   ============================================================ */
+
+const DRAFT_NEW_KEY = '__new__';
+const MAX_DRAFTS = 80;
+let draftSaveTimer = null;
+let draftStatusTimer = null;
+
+function draftTargetKey() {
+  return state.activeId || DRAFT_NEW_KEY;
+}
+
+function readDrafts() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE.drafts) || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeDrafts(drafts) {
+  try {
+    localStorage.setItem(STORAGE.drafts, JSON.stringify(drafts));
+    return true;
+  } catch (error) {
+    console.warn('draft save failed', error);
+    return false;
+  }
+}
+
+function pruneDrafts(drafts) {
+  const entries = Object.entries(drafts);
+  if (entries.length <= MAX_DRAFTS) return drafts;
+  entries
+    .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+    .slice(MAX_DRAFTS)
+    .forEach(([key]) => {
+      delete drafts[key];
+    });
+  return drafts;
+}
+
+function showDraftStatus(label) {
+  if (!dom.draftStatus) return;
+  dom.draftStatus.textContent = label;
+  dom.draftStatus.classList.add('show');
+  clearTimeout(draftStatusTimer);
+  draftStatusTimer = setTimeout(() => {
+    dom.draftStatus.classList.remove('show');
+  }, 1800);
+}
+
+function hideDraftStatus() {
+  clearTimeout(draftStatusTimer);
+  if (dom.draftStatus) {
+    dom.draftStatus.classList.remove('show');
+    dom.draftStatus.textContent = '';
+  }
+}
+
+function saveDraftNow({ silent = false } = {}) {
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = null;
+  const text = dom.input.value;
+  const key = draftTargetKey();
+  const drafts = readDrafts();
+  if (!text.trim()) {
+    delete drafts[key];
+    writeDrafts(drafts);
+    if (!silent) hideDraftStatus();
+    return;
+  }
+  const previous = drafts[key]?.text;
+  drafts[key] = { text, updatedAt: Date.now() };
+  pruneDrafts(drafts);
+  if (writeDrafts(drafts) && !silent && previous !== text) {
+    showDraftStatus('草稿已保存');
+  }
+}
+
+function scheduleDraftSave() {
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => saveDraftNow(), 220);
+}
+
+function flushDraftSave() {
+  if (draftSaveTimer) saveDraftNow({ silent: true });
+}
+
+function clearDraft(key = draftTargetKey()) {
+  const drafts = readDrafts();
+  if (!(key in drafts)) return;
+  delete drafts[key];
+  writeDrafts(drafts);
+  if (key === draftTargetKey()) hideDraftStatus();
+}
+
+function restoreDraft({ announce = false } = {}) {
+  const draft = readDrafts()[draftTargetKey()];
+  const text = typeof draft?.text === 'string' ? draft.text : '';
+  dom.input.value = text;
+  autosizeInput();
+  if (text) {
+    if (announce) showDraftStatus('已恢复草稿');
+  } else {
+    hideDraftStatus();
+  }
+}
+
+/* ============================================================
    Context usage meter
    ============================================================ */
 
@@ -2594,6 +2716,7 @@ function releaseScreenWakeLock() {
 }
 
 function handleVisibilityChange() {
+  if (document.visibilityState === 'hidden') flushDraftSave();
   if (!state.streaming) return;
   if (document.visibilityState === 'hidden') {
     state.streaming.hiddenAt = Date.now();
@@ -2616,6 +2739,7 @@ function handleVisibilityChange() {
 
 document.addEventListener('visibilitychange', handleVisibilityChange);
 window.addEventListener('pagehide', () => {
+  flushDraftSave();
   if (state.streaming) checkpointStreaming(true);
 });
 
@@ -3105,6 +3229,7 @@ function clearPendingImages() {
 async function sendMessage(rawText, imageList = null) {
   const text = String(rawText || '').trim();
   const images = normalizeImages(imageList || state.pendingImages);
+  const draftKey = state.activeId || DRAFT_NEW_KEY;
   if ((!text && !images.length) || state.streaming) return;
 
   if (!hasApiKey()) {
@@ -3154,6 +3279,9 @@ async function sendMessage(rawText, imageList = null) {
   clearPendingImages();
   autosizeInput();
   state.activeId = conv.id;
+  clearDraft(draftKey);
+  if (draftKey !== conv.id) clearDraft(conv.id);
+  hideDraftStatus();
   persist();
   renderSidebar();
   renderConversation({ keepScroll: true });
@@ -3420,7 +3548,11 @@ function saveSettingsFromModal() {
 
 async function clearAllData() {
   if (!confirm('清除所有本地对话与设置？此操作无法撤销。')) return;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = null;
   Object.values(STORAGE).forEach((key) => localStorage.removeItem(key));
+  dom.input.value = '';
+  hideDraftStatus();
   state.conversations = [];
   state.activeId = null;
   state.settings = { ...DEFAULT_SETTINGS };
@@ -4182,6 +4314,7 @@ function wireEvents() {
   });
 
   dom.input.addEventListener('input', autosizeInput);
+  dom.input.addEventListener('input', scheduleDraftSave);
   dom.input.addEventListener('compositionstart', () => {
     dom.input.dataset.composing = 'true';
   });
@@ -4340,6 +4473,7 @@ async function boot() {
   updateKeyState();
   renderSidebar();
   renderConversation();
+  restoreDraft({ announce: true });
   autosizeInput();
   checkHealth();
 

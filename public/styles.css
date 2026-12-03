@@ -2100,6 +2100,22 @@ html[data-theme="dark"] .search-chip[aria-pressed="true"] {
   color: var(--text-3);
 }
 
+.draft-status {
+  max-width: 92px;
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--text-3);
+  opacity: 0;
+  pointer-events: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: opacity 0.18s ease;
+}
+
+.draft-status.show {
+  opacity: 1;
+}
+
 .send-btn {
   width: 34px;
   height: 34px;
