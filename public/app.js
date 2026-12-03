@@ -40,11 +40,16 @@ const MAX_IMPORT_ENTRIES = 2000;
 const MAX_TURN_EDITS = 10;
 const MAX_TURN_REGENS = 10;
 const MAX_TURN_BRANCHES = 240;
-const MAX_IMAGES = 4;
-const MAX_HISTORY_IMAGES = 8;
-const MAX_IMAGE_DIMENSION = 1600;
-const IMAGE_QUALITY = 0.86;
-const MAX_IMAGE_FILE_BYTES = 24 * 1024 * 1024;
+const MAX_IMAGES = 3;
+const MAX_STORED_IMAGES = 4;
+const MAX_HISTORY_IMAGES = 4;
+const MAX_IMAGE_DIMENSION = 1280;
+const IMAGE_QUALITY = 0.8;
+const MAX_IMAGE_FILE_BYTES = 12 * 1024 * 1024;
+// Keep the encoded payload small enough for mobile WebKit/Chromium. Base64
+// roughly doubles the binary size, and the browser also holds the decoded
+// canvas while preparing an image.
+const MAX_IMAGE_TOTAL_BYTES = 4 * 1024 * 1024;
 
 const MODEL_META = {
   'deepseek-flash': {
@@ -384,10 +389,16 @@ function normalizeImage(image) {
 
 function normalizeImages(input) {
   if (!Array.isArray(input)) return [];
-  return input.map(normalizeImage).filter(Boolean).slice(0, MAX_IMAGES);
+  // Older conversations may already contain more than the new sending limit;
+  // do not silently drop those images when they are reloaded.
+  return input.map(normalizeImage).filter(Boolean).slice(0, MAX_STORED_IMAGES);
 }
 
 function normalizeMessage(message) {
+  // A message saved while it was still streaming means the tab/app was closed
+  // or the OS reclaimed the page before the stream finished. Keep the partial
+  // text and surface it as an interrupted answer with a Continue action.
+  const wasStreaming = Boolean(message.streaming);
   return {
     id: String(message.id || uid()),
     role: message.role,
@@ -399,8 +410,8 @@ function normalizeMessage(message) {
     sources: normalizeSources(message.sources),
     images: normalizeImages(message.images),
     ts: Number(message.ts) || Date.now(),
-    error: message.error ? String(message.error) : '',
-    stopped: Boolean(message.stopped),
+    error: message.error ? String(message.error) : wasStreaming ? '页面或网络中断，已保留已生成内容' : '',
+    stopped: Boolean(message.stopped) || wasStreaming,
     tokens: message.tokens || null,
     thinkingMs: Number(message.thinkingMs) || 0,
   };
@@ -1215,9 +1226,9 @@ function paintAssistant(article, message, isLastAssistant) {
   if (message.error) {
     error.hidden = false;
     error.dataset.message = message.error;
-    error.innerHTML = `${icon('i-alert')}<div><strong>请求失败</strong>${escapeHtml(
-      message.error,
-    )}<div><button type="button" data-action="regenerate">重试</button></div></div>`;
+    error.innerHTML = `${icon('i-alert')}<div><strong>${
+      message.stopped ? '生成中断' : '请求失败'
+    }</strong>${escapeHtml(message.error)}<div><button type="button" data-action="regenerate">重试</button></div></div>`;
   } else {
     error.hidden = true;
     error.innerHTML = '';
@@ -2537,6 +2548,77 @@ function updateContextMeter(force = false) {
    Streaming
    ============================================================ */
 
+let lastStreamCheckpointAt = 0;
+let screenWakeLock = null;
+
+// Mobile Safari/Chrome can suspend a backgrounded page without firing an
+// error. Persist the partial answer periodically so a process kill still
+// leaves a resumable message behind.
+function checkpointStreaming(force = false) {
+  if (!state.streaming) return;
+  const now = Date.now();
+  if (!force && now - lastStreamCheckpointAt < 1500) return;
+  // Re-serializing a conversation that contains base64 images on every chunk
+  // can itself trigger mobile memory pressure. The user message and empty
+  // assistant are already persisted when sending, which is enough to resume.
+  const conv = state.conversations.find((item) => item.id === state.streaming.convId);
+  if (!force && conv?.messages.some((message) => message.images?.length)) return;
+  lastStreamCheckpointAt = now;
+  try {
+    persist();
+  } catch {
+    /* storage failures are handled by persist */
+  }
+}
+
+async function requestScreenWakeLock() {
+  if (!('wakeLock' in navigator) || screenWakeLock) return;
+  try {
+    screenWakeLock = await navigator.wakeLock.request('screen');
+    screenWakeLock.addEventListener('release', () => {
+      screenWakeLock = null;
+    });
+  } catch {
+    screenWakeLock = null;
+  }
+}
+
+function releaseScreenWakeLock() {
+  if (!screenWakeLock) return;
+  try {
+    screenWakeLock.release();
+  } catch {
+    /* already released */
+  }
+  screenWakeLock = null;
+}
+
+function handleVisibilityChange() {
+  if (!state.streaming) return;
+  if (document.visibilityState === 'hidden') {
+    state.streaming.hiddenAt = Date.now();
+    checkpointStreaming(true);
+    return;
+  }
+  if (!state.streaming.hiddenAt) return;
+  const hiddenFor = Date.now() - state.streaming.hiddenAt;
+  state.streaming.hiddenAt = 0;
+  requestScreenWakeLock();
+  // Backgrounded mobile browsers throttle/suspend streaming reads. Once the
+  // page is visible again, do not leave the UI looking "live" forever: abort
+  // the stalled request, keep its partial text, and offer Continue.
+  if (hiddenFor > 3000) {
+    state.streaming.backgroundPaused = true;
+    state.streaming.autoResume = Boolean(state.streaming.canAutoResume);
+    state.streaming.controller.abort();
+  }
+}
+
+document.addEventListener('visibilitychange', handleVisibilityChange);
+window.addEventListener('pagehide', () => {
+  if (state.streaming) checkpointStreaming(true);
+});
+
 function historyForApi(conv, excludeId, cutoffId = null) {
   const messages = [];
   if (state.settings.systemPrompt.trim()) {
@@ -2625,12 +2707,22 @@ async function streamAssistant(conv, assistant, options = {}) {
   const continuation = Boolean(options.continuation);
 
   const controller = new AbortController();
-  state.streaming = { convId: conv.id, msgId: assistant.id, controller };
+  state.streaming = {
+    convId: conv.id,
+    msgId: assistant.id,
+    controller,
+    hiddenAt: 0,
+    backgroundPaused: false,
+    autoResume: false,
+    canAutoResume: !options.continuation && !options.keepOnFailure,
+    lastChunkAt: Date.now(),
+  };
   assistant.streaming = true;
   assistant.stopped = false;
   assistant.error = '';
   if (!continuation) assistant.startedAt = Date.now();
   setStreamingUI(true);
+  requestScreenWakeLock();
   ensureAssistantElement(conv, assistant);
 
   const headers = { 'Content-Type': 'application/json' };
@@ -2768,7 +2860,9 @@ async function streamAssistant(conv, assistant, options = {}) {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      state.streaming.lastChunkAt = Date.now();
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      checkpointStreaming();
 
       let boundary = buffer.indexOf('\n\n');
       while (boundary >= 0) {
@@ -2805,13 +2899,24 @@ async function streamAssistant(conv, assistant, options = {}) {
     assistant.searching = false;
     const aborted = error?.name === 'AbortError' || controller.signal.aborted;
     if (aborted) {
+      const backgroundPaused = Boolean(state.streaming?.backgroundPaused);
       assistant.stopped = true;
       syncTurnBranch(conv, assistant);
       conv.updatedAt = Date.now();
       persist();
       renderConversation({ keepScroll: true });
       renderSidebar();
-      if (!options.suppressErrorToast) toast('已停止生成，可点“继续生成”');
+      const autoResume = Boolean(
+        backgroundPaused && state.streaming?.autoResume && navigator.onLine && !options.suppressErrorToast,
+      );
+      if (autoResume) {
+        toast('已从后台恢复，正在继续生成');
+        window.setTimeout(() => {
+          continueAssistant(assistant.id);
+        }, 180);
+      } else if (!options.suppressErrorToast) {
+        toast(backgroundPaused ? '切到后台后生成已暂停，可点“继续生成”' : '已停止生成，可点“继续生成”');
+      }
     } else {
       const message = error.message || '未知错误';
       const networkError =
@@ -2836,6 +2941,7 @@ async function streamAssistant(conv, assistant, options = {}) {
     }
   } finally {
     if (state.streaming?.msgId === assistant.id) state.streaming = null;
+    releaseScreenWakeLock();
     setStreamingUI(false);
     updateComposerHint();
     updateContextMeter(true);
@@ -2917,6 +3023,10 @@ async function prepareImage(file) {
   context.drawImage(source, 0, 0, width, height);
   if (source.close) source.close();
   const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', IMAGE_QUALITY));
+  // Release the backing store before reading the base64 data URL: mobile
+  // WebKit otherwise holds the decoded canvas and the JPEG at the same time.
+  canvas.width = 0;
+  canvas.height = 0;
   if (!blob) throw new Error('图片压缩失败');
   return {
     id: uid(),
@@ -2965,7 +3075,13 @@ async function addImageFiles(fileList) {
       continue;
     }
     try {
-      state.pendingImages.push(await prepareImage(file));
+      const prepared = await prepareImage(file);
+      const totalBytes = state.pendingImages.reduce((sum, image) => sum + (Number(image.size) || 0), 0);
+      if (totalBytes + prepared.size > MAX_IMAGE_TOTAL_BYTES) {
+        toast(`图片总大小不能超过 ${Math.round(MAX_IMAGE_TOTAL_BYTES / 1024 / 1024)} MB`, 'error');
+        continue;
+      }
+      state.pendingImages.push(prepared);
     } catch (error) {
       toast(`图片处理失败：${error.message || '未知错误'}`, 'error');
     }
