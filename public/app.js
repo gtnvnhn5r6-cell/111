@@ -635,6 +635,10 @@ const state = {
   pendingImages: [],
 };
 
+const RENDER_MESSAGE_LIMIT = 80;
+const RENDER_MESSAGE_STEP = 40;
+let renderMessageLimit = RENDER_MESSAGE_LIMIT;
+
 if (!state.conversations.some((conv) => conv.id === state.activeId)) {
   state.activeId = state.conversations[0]?.id || null;
 }
@@ -1106,7 +1110,7 @@ function createMessageElement(message, isLastAssistant, turnId = null) {
       ? `<div class="user-images">${images
           .map(
             (image) =>
-              `<img class="user-image" src="${escapeHtml(image.dataUrl)}" alt="${escapeHtml(
+              `<img class="user-image" src="${escapeHtml(image.dataUrl)}" loading="lazy" decoding="async" alt="${escapeHtml(
                 image.name || '图片',
               )}" title="${escapeHtml(image.name || '图片')}" />`,
           )
@@ -1257,9 +1261,18 @@ function renderConversation({ keepScroll = false } = {}) {
   }
 
   const lastAssistantId = [...conv.messages].reverse().find((m) => m.role === 'assistant')?.id;
+  const start = Math.max(0, conv.messages.length - renderMessageLimit);
   const fragment = document.createDocumentFragment();
+  if (start > 0) {
+    const earlier = document.createElement('button');
+    earlier.type = 'button';
+    earlier.className = 'load-earlier';
+    earlier.textContent = `加载更早的 ${Math.min(start, RENDER_MESSAGE_STEP)} 条消息`;
+    earlier.addEventListener('click', loadEarlierMessages);
+    fragment.appendChild(earlier);
+  }
   let turnId = null;
-  for (const message of conv.messages) {
+  for (const message of conv.messages.slice(start)) {
     if (message.role === 'user') turnId = message.id;
     fragment.appendChild(createMessageElement(message, message.id === lastAssistantId, turnId));
   }
@@ -1271,17 +1284,39 @@ function renderConversation({ keepScroll = false } = {}) {
   if (!keepScroll) requestAnimationFrame(() => scrollToBottom(true));
 }
 
+function loadEarlierMessages() {
+  const scroller = dom.chatScroll;
+  const beforeHeight = scroller.scrollHeight;
+  const beforeTop = scroller.scrollTop;
+  renderMessageLimit += RENDER_MESSAGE_STEP;
+  renderConversation({ keepScroll: true });
+  requestAnimationFrame(() => {
+    scroller.scrollTop = beforeTop + Math.max(0, scroller.scrollHeight - beforeHeight);
+  });
+}
+
 function tocPreview(text) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   return clean.length > 72 ? `${clean.slice(0, 72)}…` : clean || '（空提问）';
 }
 
-function cloneMessages(messages) {
-  return JSON.parse(JSON.stringify(messages));
+function cloneMessage(message) {
+  if (!message || typeof message !== 'object') return message;
+  const copy = { ...message };
+  if (Array.isArray(message.images)) {
+    copy.images = message.images.map((image) => ({ ...image }));
+  }
+  if (Array.isArray(message.sources)) {
+    copy.sources = message.sources.map((source) => ({ ...source }));
+  }
+  if (message.tokens && typeof message.tokens === 'object') {
+    copy.tokens = { ...message.tokens };
+  }
+  return copy;
 }
 
-function cloneMessage(message) {
-  return JSON.parse(JSON.stringify(message));
+function cloneMessages(messages) {
+  return Array.isArray(messages) ? messages.map(cloneMessage) : [];
 }
 
 function ensureTurnGroup(conv, turnId) {
@@ -1694,6 +1729,7 @@ function renderToc() {
   const conv = activeConversation();
   const questions = conv ? conv.messages.filter((message) => message.role === 'user') : [];
   dom.tocCount.textContent = questions.length ? `${questions.length} 个提问` : '';
+  if (dom.tocPanel.hidden) return;
   if (!questions.length) {
     dom.tocList.innerHTML = '<div class="toc-empty">还没有提问</div>';
     state.tocTurnId = null;
@@ -1731,10 +1767,22 @@ function syncTocActive() {
   }
 }
 
-function jumpToTocMessage(messageId) {
-  const article = [...dom.messages.querySelectorAll('.msg.user')].find(
+function jumpToTocMessage(messageId, allowExpand = true) {
+  let article = [...dom.messages.querySelectorAll('.msg.user')].find(
     (item) => item.dataset.msgId === messageId,
   );
+  if (!article && allowExpand) {
+    const conv = activeConversation();
+    const index = conv ? conv.messages.findIndex((message) => message.id === messageId) : -1;
+    const start = conv ? Math.max(0, conv.messages.length - renderMessageLimit) : 0;
+    if (conv && index >= 0 && index < start) {
+      state.tocTurnId = messageId;
+      renderMessageLimit = Math.max(renderMessageLimit, conv.messages.length - index + 20);
+      renderConversation({ keepScroll: true });
+      requestAnimationFrame(() => jumpToTocMessage(messageId, false));
+      return;
+    }
+  }
   if (!article) return;
   state.tocTurnId = messageId;
   renderBranchList(activeConversation(), messageId);
@@ -1882,6 +1930,7 @@ function switchConversation(id) {
   flushDraftSave();
   clearPendingImages();
   state.activeId = id;
+  renderMessageLimit = RENDER_MESSAGE_LIMIT;
   persist();
   renderSidebar();
   renderConversation();
@@ -1898,7 +1947,10 @@ function deleteConversation(id) {
   if (state.streaming?.convId === id) stopStreaming();
   state.conversations = state.conversations.filter((item) => item.id !== id);
   clearDraft(id);
-  if (activeChanged) state.activeId = state.conversations[0]?.id || null;
+  if (activeChanged) {
+    state.activeId = state.conversations[0]?.id || null;
+    renderMessageLimit = RENDER_MESSAGE_LIMIT;
+  }
   persist();
   renderSidebar();
   renderConversation();
@@ -1912,6 +1964,7 @@ function newChat() {
   clearPendingImages();
   clearDraft(DRAFT_NEW_KEY);
   state.activeId = null;
+  renderMessageLimit = RENDER_MESSAGE_LIMIT;
   dom.input.value = '';
   autosizeInput();
   hideDraftStatus();
@@ -2243,6 +2296,7 @@ async function copyConversation(sourceId, from, to, options = {}) {
 
   state.search = '';
   dom.search.value = '';
+  renderMessageLimit = RENDER_MESSAGE_LIMIT;
   renderSidebar();
   renderConversation();
   closeSidebar();
@@ -2679,11 +2733,15 @@ let screenWakeLock = null;
 function checkpointStreaming(force = false) {
   if (!state.streaming) return;
   const now = Date.now();
-  if (!force && now - lastStreamCheckpointAt < 1500) return;
+  // Serializing a very long conversation is expensive. Save less often once
+  // the active conversation grows large, while still checkpointing hidden or
+  // page-hide immediately.
+  const conv = state.conversations.find((item) => item.id === state.streaming.convId);
+  const interval = conv && conv.messages.length > 250 ? 4000 : 1500;
+  if (!force && now - lastStreamCheckpointAt < interval) return;
   // Re-serializing a conversation that contains base64 images on every chunk
   // can itself trigger mobile memory pressure. The user message and empty
   // assistant are already persisted when sending, which is enough to resume.
-  const conv = state.conversations.find((item) => item.id === state.streaming.convId);
   if (!force && conv?.messages.some((message) => message.images?.length)) return;
   lastStreamCheckpointAt = now;
   try {

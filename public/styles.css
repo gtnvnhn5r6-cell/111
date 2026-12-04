@@ -1086,6 +1086,23 @@ html[data-theme="dark"] .orb-ring {
   display: none;
 }
 
+.load-earlier {
+  display: block;
+  margin: 0 auto 26px;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-3);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.load-earlier:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
 .msg {
   display: flex;
   gap: 13px;
