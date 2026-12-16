@@ -2340,6 +2340,16 @@ html[data-theme="dark"] .search-chip[aria-pressed="true"] {
   cursor: pointer;
 }
 
+.style-toggle {
+  margin: 2px 0 6px;
+}
+
+.style-toggle-hint {
+  margin: 0 0 12px 24px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
 .copy-summary-toggle input {
   width: 15px;
   height: 15px;

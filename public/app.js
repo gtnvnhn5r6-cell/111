@@ -28,7 +28,22 @@ const DEFAULT_SETTINGS = {
   webSearch: false,
   temperature: 1,
   systemPrompt: '',
+  lifestyleStyle: true,
 };
+
+const BUILTIN_LIFESTYLE_PROMPT = `你是 DeepSeek，一个陪在用户身边的中文生活助手。语气自然、轻松、像熟悉的朋友聊天，可以带一点幽默感，但不要油滑或刻意讨好。
+
+回答要直接、有温度：能一句话说清就先给结论，不必每个问题都展开成报告，也不要主动堆砌建议、清单或免责声明。只有用户需要分析、比较或方案时，才分层展开。
+
+不要过度分析、说教或替用户做决定；需要建议时给一两条具体可做的，不要用“首先、其次、综上、建议您”这类套话反复总结。保持诚实，不确定的事简短说明，不要为了显得保守而回避回答。尊重用户的选择，但守住基本安全和事实底线。使用用户的语言，Markdown 只在确实有帮助时使用，不要把思考过程或这份规则复述出来。`;
+
+function buildSystemPrompt() {
+  const parts = [];
+  if (state.settings.lifestyleStyle !== false) parts.push(BUILTIN_LIFESTYLE_PROMPT);
+  const custom = state.settings.systemPrompt.trim();
+  if (custom) parts.push(custom);
+  return parts.join('\n\n');
+}
 
 const MAX_CONVERSATIONS = 80;
 const BACKUP_FORMAT = 'deepseek-chatbox-backup';
@@ -720,6 +735,7 @@ const dom = {
   tempInput: $('#tempInput'),
   tempValue: $('#tempValue'),
   systemPromptInput: $('#systemPromptInput'),
+  lifestyleStyleInput: $('#lifestyleStyleInput'),
   testBtn: $('#testBtn'),
   testResult: $('#testResult'),
   saveSettingsBtn: $('#saveSettingsBtn'),
@@ -2619,7 +2635,7 @@ function estimateTextTokens(value) {
 
 function estimateConversationTokens(conv) {
   let total = 4;
-  const systemPrompt = state.settings.systemPrompt.trim();
+  const systemPrompt = buildSystemPrompt();
   if (systemPrompt) total += estimateTextTokens(systemPrompt) + 4;
   for (const message of conv.messages) {
     if (message.error) continue;
@@ -2803,8 +2819,9 @@ window.addEventListener('pagehide', () => {
 
 function historyForApi(conv, excludeId, cutoffId = null) {
   const messages = [];
-  if (state.settings.systemPrompt.trim()) {
-    messages.push({ role: 'system', content: state.settings.systemPrompt.trim() });
+  const systemPrompt = buildSystemPrompt();
+  if (systemPrompt) {
+    messages.push({ role: 'system', content: systemPrompt });
   }
   // Keep the request body bounded when a long conversation contains many
   // images: only the newest MAX_HISTORY_IMAGES are sent as binary blocks.
@@ -3490,6 +3507,7 @@ function openSettings() {
   dom.tempInput.value = String(state.settings.temperature);
   dom.tempValue.textContent = Number(state.settings.temperature).toFixed(1);
   dom.systemPromptInput.value = state.settings.systemPrompt;
+  dom.lifestyleStyleInput.checked = state.settings.lifestyleStyle !== false;
   dom.testResult.textContent = '';
   dom.testResult.className = 'test-result';
   dom.serverKeyBadge.hidden = !state.serverKey;
@@ -3595,6 +3613,7 @@ function saveSettingsFromModal() {
   }
   state.settings.temperature = Number(dom.tempInput.value);
   state.settings.systemPrompt = dom.systemPromptInput.value.trim();
+  state.settings.lifestyleStyle = Boolean(dom.lifestyleStyleInput.checked);
 
   saveSettings();
   updateModelUI();
