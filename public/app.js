@@ -599,6 +599,8 @@ function normalizeConversation(conv) {
       group.activeId = group.branches[group.branches.length - 1]?.id || '';
     }
   }
+  const bookmarks = [...new Set((Array.isArray(conv.bookmarks) ? conv.bookmarks : []).map(String))]
+    .filter((id) => messages.some((message) => message.id === id && message.role === 'user'));
   const normalized = {
     id: String(conv.id || uid()),
     title: String(conv.title || '新对话').slice(0, 200) || '新对话',
@@ -607,6 +609,7 @@ function normalizeConversation(conv) {
     messages,
     branches,
     turnBranches,
+    bookmarks,
     currentBranchLabel: String(conv.currentBranchLabel || '主分支').slice(0, 80) || '主分支',
   };
   syncActiveBranchTails(normalized);
@@ -641,6 +644,9 @@ const state = {
   activeId: localStorage.getItem(STORAGE.active) || null,
   search: '',
   tocTurnId: null,
+  tocSelectMode: false,
+  tocSelected: new Set(),
+  tocBookmarkOnly: false,
   serverKey: false,
   serverBase: 'https://api.deepseek.com',
   streaming: null,
@@ -679,6 +685,13 @@ const dom = {
   tocList: $('#tocList'),
   tocCount: $('#tocCount'),
   tocClose: $('#tocClose'),
+  tocSelectBar: $('#tocSelectBar'),
+  tocSelectCount: $('#tocSelectCount'),
+  tocSelectAllBtn: $('#tocSelectAllBtn'),
+  tocDeleteSelectedBtn: $('#tocDeleteSelectedBtn'),
+  tocSelectCancelBtn: $('#tocSelectCancelBtn'),
+  tocManageBtn: $('#tocManageBtn'),
+  tocBookmarkFilterBtn: $('#tocBookmarkFilterBtn'),
   tocBranches: $('#tocBranches'),
   tocBranchList: $('#tocBranchList'),
   tocBranchCount: $('#tocBranchCount'),
@@ -1085,11 +1098,16 @@ function renderSidebar() {
 
 function renderActions(message, isLastAssistant) {
   if (message.role === 'user') {
+    const bookmarked = Boolean(activeConversation()?.bookmarks?.includes(message.id));
     return `<button class="msg-action" type="button" data-action="copy">${icon(
       'i-copy',
     )}<span>复制</span></button><button class="msg-action" type="button" data-action="edit">${icon(
       'i-edit',
-    )}<span>修改</span></button>`;
+    )}<span>修改</span></button><button class="msg-action${
+      bookmarked ? ' bookmark-active' : ''
+    }" type="button" data-action="bookmark" aria-pressed="${bookmarked}">${icon('i-bookmark')}<span>${
+      bookmarked ? '已加书签' : '书签'
+    }</span></button>`;
   }
 
   const model = MODEL_META[message.model]?.short || 'AI';
@@ -1527,6 +1545,9 @@ function applyTurnBranch(conv, userIndex, group, branch) {
   group.activeByQuestion[branch.questionId] = branch.id;
   conv.messages = conv.messages.slice(0, userIndex);
   conv.messages.push(user, assistant, ...nextTail);
+  conv.bookmarks = (conv.bookmarks || []).filter((id) =>
+    conv.messages.some((message) => message.id === id && message.role === 'user'),
+  );
   conv.updatedAt = Date.now();
   state.tocTurnId = user.id;
 
@@ -1741,29 +1762,217 @@ function removeConversationBranches(kind) {
   );
 }
 
+function tocVisibleQuestions(conv = activeConversation()) {
+  const questions = conv ? conv.messages.filter((message) => message.role === 'user') : [];
+  if (!state.tocBookmarkOnly) return questions;
+  const bookmarks = new Set(conv?.bookmarks || []);
+  return questions.filter((message) => bookmarks.has(message.id));
+}
+
+function syncTocSelectionUI() {
+  if (!dom.tocSelectBar) return;
+  dom.tocSelectBar.hidden = !state.tocSelectMode;
+  dom.tocSelectCount.textContent = `已选 ${state.tocSelected.size} 轮`;
+  dom.tocDeleteSelectedBtn.disabled = state.tocSelected.size === 0;
+  const visible = tocVisibleQuestions();
+  const allSelected = visible.length > 0 && visible.every((message) => state.tocSelected.has(message.id));
+  dom.tocSelectAllBtn.textContent = allSelected ? '取消全选' : '全选';
+  dom.tocManageBtn.textContent = state.tocSelectMode ? '退出选择' : '选择删除';
+  dom.tocManageBtn.setAttribute('aria-pressed', String(state.tocSelectMode));
+  dom.tocList.querySelectorAll('[data-toc-select]').forEach((checkbox) => {
+    checkbox.checked = state.tocSelected.has(checkbox.dataset.tocSelect);
+  });
+  dom.tocList.querySelectorAll('.toc-item[data-toc-id]').forEach((item) => {
+    item.classList.toggle('selected', state.tocSelected.has(item.dataset.tocId));
+    const row = item.closest('.toc-row');
+    if (row) row.classList.toggle('selected', state.tocSelected.has(item.dataset.tocId));
+  });
+}
+
+function toggleTocSelected(turnId) {
+  const conv = activeConversation();
+  if (!conv || !conv.messages.some((message) => message.id === turnId && message.role === 'user')) return;
+  if (state.tocSelected.has(turnId)) state.tocSelected.delete(turnId);
+  else state.tocSelected.add(turnId);
+  syncTocSelectionUI();
+}
+
+function toggleTocSelectMode(force) {
+  if (state.streaming) {
+    toast('请先停止当前生成，再批量删除对话', 'error');
+    return;
+  }
+  state.tocSelectMode = typeof force === 'boolean' ? force : !state.tocSelectMode;
+  state.tocSelected.clear();
+  renderToc();
+}
+
+function toggleBookmark(turnId) {
+  if (state.streaming) {
+    toast('请先停止当前生成，再添加书签', 'error');
+    return;
+  }
+  const conv = activeConversation();
+  if (!conv || !conv.messages.some((message) => message.id === turnId && message.role === 'user')) return;
+  const bookmarks = new Set(conv.bookmarks || []);
+  const added = !bookmarks.has(turnId);
+  if (added) bookmarks.add(turnId);
+  else bookmarks.delete(turnId);
+  conv.bookmarks = [...bookmarks];
+  conv.updatedAt = Date.now();
+  persist();
+  renderConversation({ keepScroll: true });
+  renderSidebar();
+  renderToc();
+  toast(added ? '已为这一轮添加书签' : '已取消书签');
+}
+
+function removeSelectedTurns() {
+  if (state.streaming) {
+    toast('请先停止当前生成，再批量删除对话', 'error');
+    return;
+  }
+  const conv = activeConversation();
+  if (!conv) return;
+  const selected = new Set(
+    [...state.tocSelected].filter((id) =>
+      conv.messages.some((message) => message.id === id && message.role === 'user'),
+    ),
+  );
+  if (!selected.size) {
+    toast('请先勾选要删除的轮次');
+    return;
+  }
+  if (
+    !confirm(
+      `删除已勾选的 ${selected.size} 轮对话？对应回答也会一起删除，此操作无法撤销。`,
+    )
+  ) {
+    return;
+  }
+
+  const removedIds = new Set();
+  const kept = [];
+  for (let i = 0; i < conv.messages.length; i += 1) {
+    const message = conv.messages[i];
+    if (message.role === 'user' && selected.has(message.id)) {
+      removedIds.add(message.id);
+      if (conv.messages[i + 1]?.role === 'assistant') {
+        removedIds.add(conv.messages[i + 1].id);
+        i += 1;
+      }
+    } else {
+      kept.push(message);
+    }
+  }
+  if (!kept.length) {
+    flushDraftSave();
+    const activeChanged = state.activeId === conv.id;
+    state.conversations = state.conversations.filter((item) => item.id !== conv.id);
+    clearDraft(conv.id);
+    if (activeChanged) {
+      state.activeId = state.conversations[0]?.id || null;
+      renderMessageLimit = RENDER_MESSAGE_LIMIT;
+    }
+    state.tocSelectMode = false;
+    state.tocSelected.clear();
+    state.tocBookmarkOnly = false;
+    state.tocTurnId = null;
+    persist();
+    renderSidebar();
+    renderConversation();
+    if (activeChanged) restoreDraft({ announce: Boolean(state.activeId) });
+    toast(`已删除 ${selected.size} 轮对话`);
+    return;
+  }
+
+  for (const [turnId, group] of Object.entries(conv.turnBranches || {})) {
+    if (selected.has(turnId) || removedIds.has(turnId)) {
+      delete conv.turnBranches[turnId];
+      continue;
+    }
+    for (const branch of group.branches || []) {
+      if (Array.isArray(branch.tail)) {
+        branch.tail = branch.tail.filter((message) => !removedIds.has(message.id));
+      }
+    }
+  }
+  conv.messages = kept;
+  conv.bookmarks = (conv.bookmarks || []).filter(
+    (id) => kept.some((message) => message.id === id && message.role === 'user'),
+  );
+  pruneTurnBranches(conv);
+  syncActiveBranchTails(conv);
+  if (!kept.some((message) => message.id === state.tocTurnId && message.role === 'user')) {
+    state.tocTurnId = [...kept].reverse().find((message) => message.role === 'user')?.id || null;
+  }
+  state.tocSelectMode = false;
+  state.tocSelected.clear();
+  state.tocBookmarkOnly = false;
+  conv.updatedAt = Date.now();
+  persist();
+  renderSidebar();
+  renderConversation({ keepScroll: true });
+  renderToc();
+  toast(`已删除 ${selected.size} 轮对话`);
+}
+
 function renderToc() {
   const conv = activeConversation();
   const questions = conv ? conv.messages.filter((message) => message.role === 'user') : [];
+  const bookmarkCount = new Set(conv?.bookmarks || []).size;
   dom.tocCount.textContent = questions.length ? `${questions.length} 个提问` : '';
+  dom.tocBookmarkFilterBtn.textContent = `只看书签${bookmarkCount ? ` (${bookmarkCount})` : ''}`;
+  dom.tocBookmarkFilterBtn.setAttribute('aria-pressed', String(state.tocBookmarkOnly));
+  dom.tocManageBtn.textContent = state.tocSelectMode ? '退出选择' : '选择删除';
+  dom.tocManageBtn.setAttribute('aria-pressed', String(state.tocSelectMode));
+  dom.tocSelectBar.hidden = !state.tocSelectMode;
+  if (state.tocSelectMode) {
+    const valid = new Set(questions.map((message) => message.id));
+    for (const id of [...state.tocSelected]) {
+      if (!valid.has(id)) state.tocSelected.delete(id);
+    }
+  }
   if (dom.tocPanel.hidden) return;
+  const visible = tocVisibleQuestions(conv);
+  const bookmarks = new Set(conv?.bookmarks || []);
   if (!questions.length) {
     dom.tocList.innerHTML = '<div class="toc-empty">还没有提问</div>';
     state.tocTurnId = null;
+  } else if (!visible.length) {
+    dom.tocList.innerHTML = '<div class="toc-empty">还没有已加书签的提问</div>';
+    state.tocTurnId = null;
   } else {
-    dom.tocList.innerHTML = questions
-      .map(
-        (message, index) =>
-          `<button class="toc-item" type="button" data-toc-id="${escapeHtml(message.id)}"><span class="toc-index">${
-            index + 1
-          }</span><span class="toc-text">${escapeHtml(tocPreview(message.content))}</span></button>`,
-      )
+    dom.tocList.innerHTML = visible
+      .map((message) => {
+        const index = questions.indexOf(message);
+        const id = escapeHtml(message.id);
+        const selected = state.tocSelected.has(message.id);
+        const marked = bookmarks.has(message.id);
+        return `<div class="toc-row${selected ? ' selected' : ''}">${
+          state.tocSelectMode
+            ? `<label class="toc-select" title="选择第 ${index + 1} 轮"><input type="checkbox" data-toc-select="${id}"${
+                selected ? ' checked' : ''
+              } aria-label="选择第 ${index + 1} 轮" /></label>`
+            : ''
+        }<button class="toc-item" type="button" data-toc-id="${id}"><span class="toc-index">${
+          index + 1
+        }</span><span class="toc-text">${escapeHtml(tocPreview(message.content))}</span></button><button class="toc-bookmark-btn${
+          marked ? ' active' : ''
+        }" type="button" data-toc-bookmark="${id}" aria-label="${
+          marked ? '取消书签' : '添加书签'
+        }" aria-pressed="${marked}" title="${marked ? '取消书签' : '为这一轮添加书签'}">${icon(
+          'i-bookmark',
+        )}</button></div>`;
+      })
       .join('');
-    if (!questions.some((message) => message.id === state.tocTurnId)) {
-      state.tocTurnId = questions[questions.length - 1].id;
+    if (!visible.some((message) => message.id === state.tocTurnId)) {
+      state.tocTurnId = visible[visible.length - 1].id;
     }
     syncTocActive();
   }
   renderBranchList(conv, state.tocTurnId);
+  syncTocSelectionUI();
 }
 
 function syncTocActive() {
@@ -1946,6 +2155,10 @@ function switchConversation(id) {
   flushDraftSave();
   clearPendingImages();
   state.activeId = id;
+  state.tocSelectMode = false;
+  state.tocSelected.clear();
+  state.tocBookmarkOnly = false;
+  state.tocTurnId = null;
   renderMessageLimit = RENDER_MESSAGE_LIMIT;
   persist();
   renderSidebar();
@@ -1965,6 +2178,10 @@ function deleteConversation(id) {
   clearDraft(id);
   if (activeChanged) {
     state.activeId = state.conversations[0]?.id || null;
+    state.tocSelectMode = false;
+    state.tocSelected.clear();
+    state.tocBookmarkOnly = false;
+    state.tocTurnId = null;
     renderMessageLimit = RENDER_MESSAGE_LIMIT;
   }
   persist();
@@ -1980,6 +2197,10 @@ function newChat() {
   clearPendingImages();
   clearDraft(DRAFT_NEW_KEY);
   state.activeId = null;
+  state.tocSelectMode = false;
+  state.tocSelected.clear();
+  state.tocBookmarkOnly = false;
+  state.tocTurnId = null;
   renderMessageLimit = RENDER_MESSAGE_LIMIT;
   dom.input.value = '';
   autosizeInput();
@@ -4287,9 +4508,43 @@ function wireEvents() {
   dom.tocClose.addEventListener('click', () => toggleToc(false));
   dom.clearBranchesBtn.addEventListener('click', openBranchClearDialog);
   dom.tocList.addEventListener('click', (event) => {
+    const bookmark = event.target.closest('[data-toc-bookmark]');
+    if (bookmark) {
+      event.stopPropagation();
+      toggleBookmark(bookmark.dataset.tocBookmark);
+      return;
+    }
     const item = event.target.closest('[data-toc-id]');
     if (!item) return;
+    if (state.tocSelectMode) {
+      toggleTocSelected(item.dataset.tocId);
+      return;
+    }
     jumpToTocMessage(item.dataset.tocId);
+  });
+  dom.tocList.addEventListener('change', (event) => {
+    const checkbox = event.target.closest('[data-toc-select]');
+    if (!checkbox) return;
+    if (checkbox.checked) state.tocSelected.add(checkbox.dataset.tocSelect);
+    else state.tocSelected.delete(checkbox.dataset.tocSelect);
+    syncTocSelectionUI();
+  });
+  dom.tocManageBtn.addEventListener('click', () => toggleTocSelectMode());
+  dom.tocSelectAllBtn.addEventListener('click', () => {
+    const visible = tocVisibleQuestions();
+    const allSelected = visible.length > 0 && visible.every((q) => state.tocSelected.has(q.id));
+    visible.forEach((q) => {
+      if (allSelected) state.tocSelected.delete(q.id);
+      else state.tocSelected.add(q.id);
+    });
+    syncTocSelectionUI();
+  });
+  dom.tocDeleteSelectedBtn.addEventListener('click', removeSelectedTurns);
+  dom.tocSelectCancelBtn.addEventListener('click', () => toggleTocSelectMode(false));
+  dom.tocBookmarkFilterBtn.addEventListener('click', () => {
+    state.tocBookmarkOnly = !state.tocBookmarkOnly;
+    state.tocSelected.clear();
+    renderToc();
   });
   dom.tocBranchList.addEventListener('click', (event) => {
     const item = event.target.closest('[data-branch-id]');
@@ -4453,6 +4708,7 @@ function wireEvents() {
 
     if (action.dataset.action === 'copy') copyText(message.content);
     if (action.dataset.action === 'edit') beginEditMessage(article, message);
+    if (action.dataset.action === 'bookmark') toggleBookmark(message.id);
     if (action.dataset.action === 'continue') continueAssistant(message.id);
     if (action.dataset.action === 'regenerate') regenerate(message.id);
   });
